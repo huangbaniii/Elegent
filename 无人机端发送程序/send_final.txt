@@ -1,0 +1,253 @@
+# 单节点测试程序，无人机朝着某个方向飞行，并不断发送位置信息
+import os
+import socket
+import time
+import binascii
+import serial
+import datetime
+import subprocess
+import sys
+import random
+import string
+import threading
+from multiprocessing import Process, Queue
+from dronekit import connect, VehicleMode, LocationGlobalRelative
+from pymavlink import mavutil
+import threading
+
+# 定义arm_and_takeoff函数，使无人机解锁并起飞到目标高度 
+# 参数aTargetAltitude即为目标高度，单位为米 
+def arm_and_takeoff(aTargetAltitude):
+    # 进行起飞前检查 
+    print("Basic pre-armchecks")
+    # vehicle.is_armable会检查飞控是否启动完成、有无GPS fix、卡曼滤波器 
+    # 是否初始化完毕。若以上检查通过，则会返回True
+    while not vehicle.is_armable:
+        print(" Waiting for vehicle toinitialise...")
+        time.sleep(1)
+
+    # 解锁无人机（电机将开始旋转）
+    print("Arming motors")
+    # 将无人机的飞行模式切换成"GUIDED"（一般建议在GUIDED模式下控制无人机）
+    vehicle.mode =VehicleMode("GUIDED")
+    # 通过设置vehicle.armed状态变量为True，解锁无人机
+    vehicle.armed = True
+
+    # 在无人机起飞之前，确认电机已经解锁
+    while not vehicle.armed:
+        print(" Waiting forarming...")
+        time.sleep(1)
+
+    # 发送起飞指令
+    print("Taking off!")
+    # simple_takeoff将发送指令，使无人机起飞并上升到目标高度
+    vehicle.simple_takeoff(aTargetAltitude)
+
+    # 在无人机上升到目标高度之前，阻塞程序
+    while True:
+        print(" Altitude: ",vehicle.location.global_relative_frame.alt)
+        # 当高度上升到目标高度的0.95倍时，即认为达到了目标高度，退出循环
+        #vehicle.location.global_relative_frame.alt为相对于home点的高度
+        if vehicle.location.global_relative_frame.alt>= aTargetAltitude * 0.95:
+            print("Reached targetaltitude")
+            break
+        # 等待1s
+        time.sleep(1)
+
+#往指定方向移动函数
+def send_ned_velocity(velocity_x, velocity_y, velocity_z, duration):
+    """
+    Move vehicle in direction based on specified velocity vectors.
+    """
+    msg = vehicle.message_factory.set_position_target_local_ned_encode(
+        0,
+        0, 0,
+        mavutil.mavlink.MAV_FRAME_LOCAL_NED,
+        0b0000111111000111,
+        0, 0, 0,
+        velocity_x, velocity_y, velocity_z,
+        0, 0, 0,
+        0, 0)
+    #循环发送几次
+    for x in range(0,duration):
+        #发送指令
+        vehicle.send_mavlink(msg)
+        time.sleep(1)
+
+def send(num, jing, wei, gao):  # 包含序列号，经纬度和高度信息
+    a1 = int(num[2:4], 16)  # 16进制的序列号,序列号大小小于256的话0x后就只有两位
+    a2 = int(num[4:6], 16)
+    a3 = int(num[6:8], 16)
+    a4 = int(num[8:10], 16)
+    a5 = int(jing[2:4], 16)
+    a6 = int(jing[4:6], 16)
+    a7 = int(jing[6:8], 16)
+    a8 = int(jing[8:10], 16)
+    a9 = int(wei[2:4], 16)
+    a10 = int(wei[4:6], 16)
+    a11 = int(wei[6:8], 16)
+    a12 = int(wei[8:10], 16)
+    a13 = int(gao[2:4], 16)
+    a14 = int(gao[4:6], 16)
+    a15 = int(gao[6:8], 16)
+    a16 = int(gao[8:10], 16)
+    # test2第一行为帧头中除了7E外的其余部分，第二行为负载长度，第三行为固定内容，第四行为负载，这些数据全部用于CRC校验
+    test2 = (0x44, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00,
+             0x10,
+             0x00, 0x89,
+             a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16)
+    # print('元组:', test2)
+
+    # CRC校验
+    crc = 0
+    for temp in test2:
+        crc = (crc >> 8) | (crc << 8)
+        if len(bin(crc)) > 18:  # 仅有crc左移时会出现超出范围
+            crc = int(str(bin(crc))[-16:], 2)
+        crc ^= temp
+        crc ^= (crc & 0xff) >> 4
+        crc ^= crc << 12
+        if len(bin(crc)) > 18:
+            crc = int(str(bin(crc))[-16:], 2)
+        crc ^= (crc & 0xff) << 5
+        if len(bin(crc)) > 18:
+            crc = int(str(bin(crc))[-16:], 2)
+    crc = bin(crc)[2:].zfill(16)
+    # print('CRC:', crc, type(crc))
+    temp = int(crc[-8:] + crc[:-8].zfill(8), 2)
+
+    # test_temp2用于构造数据包，第一部分为固定帧头，第二部分为test2中的数据，第三部分为CRC校验值，第四部分为固定帧尾
+    test_temp2 = (0x7E, ) + test2 + (int(temp / 256), int(temp % 256),) + (0x7e,)
+    # print('test_temp2:', test_temp2)
+    ser_loc.write(test_temp2)
+
+# 串口端口信息
+SERIAL_PORT_1 = '/dev/ttyUSB1'  # 用于向发送节点传输位置信息
+# 初始化串口
+ser_loc = serial.Serial(SERIAL_PORT_1, baudrate=115200, timeout=0.50)
+ser_loc.flushInput()  # 清除rssi串口数据
+
+
+# 改为当前连接的pixhawk飞控的端口 
+connection_string ='/dev/ttyUSB0'
+print('Connectingto vehicle on: %s' % connection_string)
+# connect函数将会返回一个Vehicle类型的对象，即此处的vehicle 
+# 即可认为是无人机的主体，通过vehicle对象，我们可以直接控制无人机 
+vehicle =connect(connection_string, wait_ready=True,baud=921600)
+
+for j in range(100, 500):
+    a = str(vehicle.location.global_relative_frame)  # 获取当前无人机的位置信息
+    # print('a: ', vehicle.location.global_relative_frame)
+    # print('b: ', vehicle.location.global_frame)
+    str_wei = a.split(',')[0]
+    str_jing = a.split(',')[1]
+    str_gao = a.split(',')[2]  # 将获取到的位置信息以“，”分割，分别提取经纬度和高度
+    
+    wei = str_wei[27:]
+    jing = str_jing[4:]
+    gao = str_gao[4:]   # 提取准确的经纬度和高度数据
+    
+    jing_float = float(jing)
+    wei_float = float(wei)
+    gao_float = abs(float(gao))  # 将str型的数据转为float型
+    # print('float:  ', jing_float, '  ', wei_float, '  ', gao_float, type(jing_float))
+
+    # 将浮点数变为整形数据
+    num_int = j
+    jing_int = int(jing_float * 10 ** 7) + 10 ** 9
+    wei_int = int(wei_float * 10 ** 7) + 10 ** 8
+    gao_int = int(gao_float * 10 ** 3)
+    if gao_int >= 100000:  # 说明超过100m，有6位数，例如156.042
+        gao_int = gao_int + 10 ** 5
+    elif 10000 <= gao_int <= 100000:  # 说明超过10m，有5位数，例如56.042
+        gao_int = gao_int + 10 ** 4
+    else:
+        gao_int = gao_int + 10 ** 3  # 说明不超过10m，有4位数，例如6.042
+    # print('十进制:', num_int, '  ', jing_int, '  ', wei_int, '  ', gao_int)
+
+    # 将整形数转为16进制数
+    num_16 = hex(num_int)
+    jing_16 = hex(jing_int)
+    wei_16 = hex(wei_int)
+    gao_16 = hex(gao_int)
+    # print('十六进制:', num_16, '  ', jing_16, '  ', wei_16, '  ', gao_16, type(jing_16))
+
+    # 将16进制数在前面补0，补够四个字节，但是高度是补够2个字节，即16位
+    num_end = num_16[0:2] + num_16[2:].zfill(8)
+    jing_end = jing_16[0:2] + jing_16[2:].zfill(8)
+    wei_end = wei_16[0:2] + wei_16[2:].zfill(8)
+    gao_end = gao_16[0:2] + gao_16[2:].zfill(8)
+    # print('十六进制补位之后:', num_end, '  ', jing_end, '  ', wei_end, '  ', gao_end, type(jing_end))
+
+    send(num_end, jing_end, wei_end, gao_end)
+    # print('send successfully')
+    time.sleep(0.05)
+
+time.sleep(5)
+# 调用上面声明的arm_and_takeoff函数，目标高度10m
+arm_and_takeoff(6)
+print(" GlobalLocation (relative altitude): %s" % vehicle.location.global_relative_frame)
+print(" Local Location: %s" % vehicle.location.local_frame)
+
+time.sleep(8)
+def fun1():
+    send_ned_velocity(-1,0,0,100)
+    time.sleep(180)
+
+def fun2():
+
+    for j in range(1, 8000):
+        a = str(vehicle.location.global_relative_frame)  # 获取当前无人机的位置信息
+        # print('a: ', vehicle.location.global_relative_frame)
+        # print('b: ', vehicle.location.global_frame)
+        str_wei = a.split(',')[0]
+        str_jing = a.split(',')[1]
+        str_gao = a.split(',')[2]  # 将获取到的位置信息以“，”分割，分别提取经纬度和高度
+        
+        wei = str_wei[27:]
+        jing = str_jing[4:]
+        gao = str_gao[4:]   # 提取准确的经纬度和高度数据
+        
+        jing_float = float(jing)
+        wei_float = float(wei)
+        gao_float = abs(float(gao))  # 将str型的数据转为float型
+        # print('float:  ', jing_float, '  ', wei_float, '  ', gao_float, type(jing_float))
+
+        # 将浮点数变为整形数据
+        num_int = j
+        jing_int = int(jing_float * 10 ** 7) + 10 ** 9
+        wei_int = int(wei_float * 10 ** 7) + 10 ** 8
+        gao_int = int(gao_float * 10 ** 3)
+        if gao_int >= 100000:  # 说明超过100m，有6位数，例如156.042
+            gao_int = gao_int + 10 ** 5
+        elif 10000 <= gao_int <= 100000:  # 说明超过10m，有5位数，例如56.042
+            gao_int = gao_int + 10 ** 4
+        else:
+            gao_int = gao_int + 10 ** 3  # 说明不超过10m，有4位数，例如6.042
+        # print('十进制:', num_int, '  ', jing_int, '  ', wei_int, '  ', gao_int)
+
+        # 将整形数转为16进制数
+        num_16 = hex(num_int)
+        jing_16 = hex(jing_int)
+        wei_16 = hex(wei_int)
+        gao_16 = hex(gao_int)
+        # print('十六进制:', num_16, '  ', jing_16, '  ', wei_16, '  ', gao_16, type(jing_16))
+
+        # 将16进制数在前面补0，补够四个字节，但是高度是补够2个字节，即16位
+        num_end = num_16[0:2] + num_16[2:].zfill(8)
+        jing_end = jing_16[0:2] + jing_16[2:].zfill(8)
+        wei_end = wei_16[0:2] + wei_16[2:].zfill(8)
+        gao_end = gao_16[0:2] + gao_16[2:].zfill(8)
+        # print('十六进制补位之后:', num_end, '  ', jing_end, '  ', wei_end, '  ', gao_end, type(jing_end))
+
+        send(num_end, jing_end, wei_end, gao_end)
+        # print('send successfully')
+        time.sleep(0.025)
+
+
+thread1 = threading.Thread(target = fun1)
+thread2 = threading.Thread(target = fun2)
+thread1.start()
+thread2.start()
+thread1.join()
+thread2.join()
